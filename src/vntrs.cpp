@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "objective_validation.h"
+#include "optimization_metrics.h"
 
 using namespace Rcpp;
 
@@ -23,10 +24,15 @@ struct Controls {
   double beta;
   int iterlim;
   double tolerance;
+  double known_optimum_radius;
   double inferior_tolerance;
+  double interruption_gradient_tolerance;
+  bool relative_scale;
+  double gradient_tolerance;
   bool has_time_limit;
   double time_limit;
-  int cores;
+  bool has_evaluation_limit;
+  int evaluation_limit;
   arma::vec par_lower;
   arma::vec par_upper;
   bool collect_all_optima;
@@ -43,13 +49,18 @@ static Controls create_controls(
     double beta,
     int iterlim,
     double tolerance,
+    double known_optimum_radius,
     double inferior_tolerance,
+    double interruption_gradient_tolerance,
+    bool relative_scale,
     bool has_time_limit,
     double time_limit,
-    int cores,
+    bool has_evaluation_limit,
+    int evaluation_limit,
     NumericVector par_lower_vec,
     NumericVector par_upper_vec,
-    bool collect_all_optima
+    bool collect_all_optima,
+    double gradient_tolerance
 ) {
 
   Controls cfg;
@@ -75,8 +86,18 @@ static Controls create_controls(
   if (!R_finite(tolerance) || tolerance < 0.0) {
     stop("'tolerance' must be finite and greater than or equal to zero.");
   }
+  if (!R_finite(known_optimum_radius) || known_optimum_radius < 0.0) {
+    stop("'known_optimum_radius' must be finite and greater than or equal to zero.");
+  }
   if (!R_finite(inferior_tolerance) || inferior_tolerance < 0.0) {
     stop("'inferior_tolerance' must be finite and greater than or equal to zero.");
+  }
+  if (!R_finite(interruption_gradient_tolerance) ||
+      interruption_gradient_tolerance < 0.0) {
+    stop("'interruption_gradient_tolerance' must be finite and greater than or equal to zero.");
+  }
+  if (!R_finite(gradient_tolerance) || gradient_tolerance <= 0.0) {
+    stop("'gradient_tolerance' must be finite and positive.");
   }
   if (init_max < init_min) {
     stop("'init_max' must be greater than or equal to 'init_min'.");
@@ -88,10 +109,13 @@ static Controls create_controls(
   } else {
     time_limit = 0.0;
   }
-  if (cores <= 0) {
-    stop("'cores' must be positive.");
+  if (has_evaluation_limit) {
+    if (evaluation_limit <= 0) {
+      stop("'evaluation_limit' must be positive.");
+    }
+  } else {
+    evaluation_limit = 0;
   }
-
   if (par_lower_vec.size() != npar) {
     stop("'lower' must have length matching 'npar'.");
   }
@@ -125,85 +149,95 @@ static Controls create_controls(
   cfg.beta = beta;
   cfg.iterlim = iterlim;
   cfg.tolerance = tolerance;
+  cfg.known_optimum_radius = known_optimum_radius;
   cfg.inferior_tolerance = inferior_tolerance;
+  cfg.interruption_gradient_tolerance = interruption_gradient_tolerance;
+  cfg.relative_scale = relative_scale;
+  cfg.gradient_tolerance = gradient_tolerance;
   cfg.has_time_limit = has_time_limit;
   cfg.time_limit = time_limit;
-  cfg.cores = cores;
+  cfg.has_evaluation_limit = has_evaluation_limit;
+  cfg.evaluation_limit = evaluation_limit;
   cfg.par_lower = as<arma::vec>(par_lower_vec);
   cfg.par_upper = as<arma::vec>(par_upper_vec);
   cfg.collect_all_optima = collect_all_optima;
 
-  try {
-    Environment parallel_env = Environment::namespace_env("parallel");
-    Function detectCores = parallel_env["detectCores"];
-    SEXP detected = detectCores();
-    if (!Rf_isNull(detected)) {
-      int max_cores = as<int>(detected);
-      if (max_cores > 0 && cfg.cores > max_cores) {
-        warning("'cores' reduced to available cores.");
-        cfg.cores = max_cores;
-      }
-    }
-  } catch (const std::exception& ex) {
-    warning("Failed to query available cores: %s", ex.what());
-  }
-
   return cfg;
 }
 
-static void check_function(Function f, int npar, const Controls& controls) {
-  int test_runs = 10;
-  NumericVector samples = runif(test_runs * npar, controls.init_min, controls.init_max);
-  NumericMatrix points(test_runs, npar);
-  for (int i = 0, idx = 0; i < test_runs; ++i) {
-    for (int j = 0; j < npar; ++j, ++idx) {
-      double value = std::round(samples[idx] * 10.0) / 10.0;
-      points(i, j) = value;
+static arma::vec initialization_center(int npar, const Controls& controls) {
+  arma::vec point(npar);
+  for (int i = 0; i < npar; ++i) {
+    double low = controls.par_lower(i);
+    double upp = controls.par_upper(i);
+    if (std::isfinite(low) && std::isfinite(upp)) {
+      point(i) = 0.5 * low + 0.5 * upp;
+    } else {
+      point(i) = 0.5 * controls.init_min + 0.5 * controls.init_max;
+      if (std::isfinite(low)) {
+        point(i) = std::max(point(i), low);
+      }
+      if (std::isfinite(upp)) {
+        point(i) = std::min(point(i), upp);
+      }
     }
   }
+  return point;
+}
 
-  for (int run = 0; run < test_runs; ++run) {
-    NumericVector point = points(run, _);
-    arma::vec point_vec = Rcpp::as<arma::vec>(point);
-    vntrs::parse_objective(
-      f,
-      point_vec,
-      /*require_finite_gradient=*/true,
-      /*require_finite_hessian=*/true);
+static void check_function(Function f, int npar, const Controls& controls) {
+  arma::vec point = initialization_center(npar, controls);
+  vntrs::parse_objective(
+    f, point, /*need_gradient=*/false, controls.par_lower, controls.par_upper
+  );
+}
+
+static bool same_point(const arma::vec& x, const arma::vec& y,
+                       double tolerance, bool relative_scale) {
+  arma::vec difference = arma::abs(x - y);
+  if (relative_scale) {
+    arma::vec scale = arma::max(
+      arma::max(arma::abs(x), arma::abs(y)), arma::ones<arma::vec>(x.n_elem)
+    );
+    difference /= scale;
   }
+  return arma::max(difference) <= tolerance;
 }
 
 struct OptimaStorage {
   int npar;
   std::vector<arma::vec> arguments;
   std::vector<double> values;
+  std::vector<arma::mat> models;
 
   explicit OptimaStorage(int npar_) : npar(npar_) {}
 
   bool empty() const { return values.empty(); }
   std::size_t size() const { return values.size(); }
 
-  void append(const arma::vec& argument, double value) {
+  void append(const arma::vec& argument,
+              double value,
+              const arma::mat& model) {
     arguments.push_back(argument);
     values.push_back(value);
+    if (model.n_rows == static_cast<arma::uword>(npar) &&
+        model.n_cols == static_cast<arma::uword>(npar) && model.is_finite()) {
+      models.push_back(model);
+    } else {
+      models.push_back(arma::eye<arma::mat>(npar, npar));
+    }
   }
 
-  bool unique(const arma::vec& argument, double tolerance) const {
+  bool unique(const arma::vec& argument, double tolerance,
+              bool relative_scale) const {
     if (arguments.empty()) {
       return true;
     }
     if (!argument.is_finite()) {
       return false;
     }
-    double tol_sq = tolerance * tolerance;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
-      const arma::vec& current = arguments[i];
-      arma::vec diff = current - argument;
-      double dist_sq = arma::dot(diff, diff);
-      if (!std::isfinite(dist_sq)) {
-        dist_sq = std::numeric_limits<double>::infinity();
-      }
-      if (dist_sq < tol_sq) {
+      if (same_point(arguments[i], argument, tolerance, relative_scale)) {
         return false;
       }
     }
@@ -251,20 +285,26 @@ struct OptimaStorage {
     }
     return arguments[idx];
   }
+
+  arma::mat best_model(bool minimize) const {
+    int idx = best_index(minimize);
+    if (idx < 0 || static_cast<std::size_t>(idx) >= models.size()) {
+      return arma::eye<arma::mat>(npar, npar);
+    }
+    return models[idx];
+  }
 };
 
 static bool should_interrupt(
-   Function f,
    const arma::vec& point,
+   double value,
+   const arma::vec& gradient,
    const OptimaStorage& storage,
    bool minimize,
-   double inferior_tolerance,
+   const Controls& controls,
    bool quiet,
    bool collect_all_optima
 ) {
-  if (collect_all_optima) {
-    return false;
-  }
   if (storage.empty()) {
     return false;
   }
@@ -272,53 +312,73 @@ static bool should_interrupt(
     return false;
   }
 
-  arma::vec best_argument = storage.best_argument(minimize);
   double best_value = storage.best_value(minimize);
   if (!std::isfinite(best_value)) {
     return false;
   }
 
+  bool near_known_optimum = false;
   for (std::size_t i = 0; i < storage.arguments.size(); ++i) {
     arma::vec diff = storage.arguments[i] - point;
+    if (controls.relative_scale) {
+      for (arma::uword j = 0; j < diff.n_elem; ++j) {
+        double scale = std::max(
+          1.0,
+          std::max(std::fabs(storage.arguments[i](j)), std::fabs(point(j)))
+        );
+        diff(j) /= scale;
+      }
+    }
     double dist_sq = arma::dot(diff, diff);
     if (!std::isfinite(dist_sq)) {
       dist_sq = std::numeric_limits<double>::infinity();
     }
-    if (dist_sq <= 1.0) {
+    near_known_optimum = near_known_optimum ||
+      std::sqrt(dist_sq) <= controls.known_optimum_radius;
+    if (same_point(
+          storage.arguments[i], point, controls.tolerance,
+          controls.relative_scale)) {
       if (!quiet) {
         Rcpp::Rcout << " [optimum already visited]";
       }
       return true;
     }
   }
+  if (collect_all_optima) return false;
 
-  vntrs::ObjectiveComponents eval = vntrs::parse_objective(
-    f,
-    point,
-    /*require_finite_gradient=*/false,
-    /*require_finite_hessian=*/false);
-  arma::vec gradient = eval.gradient;
-  double value = eval.value;
   if (!gradient.is_finite() || !std::isfinite(value)) {
     return false;
   }
 
-  double grad_norm_sq = arma::dot(gradient, gradient);
-  if (grad_norm_sq <= std::pow(1e-3, 2)) {
-    if (minimize) {
-      if (value > best_value + inferior_tolerance) {
-        if (!quiet) {
-          Rcpp::Rcout << " [optimum inferior to best known]";
-        }
-        return true;
+  double gradient_measure;
+  if (controls.relative_scale) {
+    arma::vec directed_gradient = minimize ? gradient : -gradient;
+    gradient_measure = vntrs::gradient_measure(
+      directed_gradient, point, value, controls.par_lower, controls.par_upper,
+      true
+    );
+  } else {
+    gradient_measure = arma::norm(gradient, 2);
+  }
+  if (std::isfinite(gradient_measure) &&
+      gradient_measure <= controls.interruption_gradient_tolerance) {
+    double objective_scale = controls.relative_scale
+      ? std::max(1.0, std::fabs(best_value)) : 1.0;
+    double inferiority = minimize ? value - best_value : best_value - value;
+    inferiority /= objective_scale;
+    bool no_meaningful_improvement =
+      inferiority >= -controls.inferior_tolerance;
+    if (near_known_optimum && no_meaningful_improvement) {
+      if (!quiet) {
+        Rcpp::Rcout << " [optimum already visited]";
       }
-    } else {
-      if (value < best_value - inferior_tolerance) {
-        if (!quiet) {
-          Rcpp::Rcout << " [optimum inferior to best known]";
-        }
-        return true;
+      return true;
+    }
+    if (inferiority > controls.inferior_tolerance) {
+      if (!quiet) {
+        Rcpp::Rcout << " [optimum inferior to best known]";
       }
+      return true;
     }
   }
 
@@ -334,9 +394,12 @@ List trust_region_cpp(
     int iterlim,
     bool minimize,
     double tol,
+    bool relative_scale,
     double eta,
     NumericVector lower,
-    NumericVector upper
+    NumericVector upper,
+    Nullable<NumericMatrix> initial_model = R_NilValue,
+    double initial_delta = -1.0
 );
 
 static List run_local(
@@ -345,49 +408,96 @@ static List run_local(
     bool minimize,
     const Controls& controls,
     OptimaStorage& storage,
-    bool quiet
+    bool quiet,
+    int iteration_limit
 ) {
-  int batches = storage.empty() ? 1 : controls.iterlim;
-  arma::vec current = parinit;
-  List last;
-
-  for (int b = 0; b < batches; ++b) {
-    int iterlim = std::max(1, controls.iterlim / (storage.empty() ? 1 : batches));
-    last = trust_region_cpp(
-      f,
-      wrap(current),
-      1.0,
-      10.0,
-      iterlim,
-      minimize,
-      1e-6,
-      0.1,
-      wrap(controls.par_lower),
-      wrap(controls.par_upper)
+  vntrs::ObjectiveComponents start = vntrs::parse_objective(
+    f, parinit, /*need_gradient=*/false, controls.par_lower,
+    controls.par_upper, /*allow_nonfinite=*/true
+  );
+  if (!std::isfinite(start.value)) {
+    return List::create(
+      Named("success") = false,
+      Named("value") = NA_REAL,
+      Named("argument") = NumericVector(storage.npar, NA_REAL)
     );
-
-    bool converged = as<bool>(last["converged"]);
-    arma::vec argument = as<arma::vec>(last["argument"]);
-
-    if (b < batches - 1) {
-      if (converged) {
-        break;
-      }
-      if (should_interrupt(
-            f, argument, storage, minimize, controls.inferior_tolerance,
-            quiet, controls.collect_all_optima)
-          )
-        {
-        NumericVector arg_out(storage.npar, NA_REAL);
-        return List::create(
-          Named("success") = false,
-          Named("value") = NA_REAL,
-          Named("argument") = arg_out
+  }
+  arma::vec current = parinit;
+  int remaining = std::max(1, iteration_limit);
+  List last;
+  bool has_state = false;
+  bool warm_start = !storage.empty();
+  while (remaining > 0) {
+    int chunk = storage.empty() ? remaining : std::min(20, remaining);
+    if (!has_state) {
+      if (warm_start) {
+        NumericMatrix warm_model = wrap(storage.best_model(minimize));
+        last = trust_region_cpp(
+          f,
+          wrap(current),
+          1.0,
+          10.0,
+          chunk,
+          minimize,
+          controls.gradient_tolerance,
+          controls.relative_scale,
+          0.1,
+          wrap(controls.par_lower),
+          wrap(controls.par_upper),
+          warm_model,
+          1.0
+        );
+      } else {
+        last = trust_region_cpp(
+          f,
+          wrap(current),
+          1.0,
+          10.0,
+          chunk,
+          minimize,
+          controls.gradient_tolerance,
+          controls.relative_scale,
+          0.1,
+          wrap(controls.par_lower),
+          wrap(controls.par_upper)
         );
       }
-      current = argument;
+      has_state = true;
     } else {
-      current = argument;
+      NumericMatrix previous_model = last["model"];
+      double previous_radius = as<double>(last["radius"]);
+      last = trust_region_cpp(
+        f,
+        wrap(current),
+        1.0,
+        10.0,
+        chunk,
+        minimize,
+        controls.gradient_tolerance,
+        controls.relative_scale,
+        0.1,
+        wrap(controls.par_lower),
+        wrap(controls.par_upper),
+        previous_model,
+        previous_radius
+      );
+    }
+    remaining -= chunk;
+    bool converged = as<bool>(last["converged"]);
+    current = as<arma::vec>(last["argument"]);
+    if (converged || remaining == 0) {
+      break;
+    }
+    if (should_interrupt(
+          current, as<double>(last["value"]),
+          as<arma::vec>(last["gradient"]), storage, minimize,
+          controls, quiet, controls.collect_all_optima)) {
+      NumericVector arg_out(storage.npar, NA_REAL);
+      return List::create(
+        Named("success") = false,
+        Named("value") = NA_REAL,
+        Named("argument") = arg_out
+      );
     }
   }
 
@@ -404,19 +514,19 @@ static List run_local(
   return List::create(
     Named("success") = as<bool>(last["converged"]),
     Named("value") = value,
-    Named("argument") = argument_out
+    Named("argument") = argument_out,
+    Named("model") = last["model"],
+    Named("radius") = last["radius"]
   );
 }
 
 static std::vector<arma::vec> select_neighbors(
-    Function f, const arma::vec& x, double expansion, const Controls& controls
+    const arma::vec& x,
+    double expansion,
+    const Controls& controls,
+    const arma::mat& curvature
 ) {
-  vntrs::ObjectiveComponents eval = vntrs::parse_objective(
-    f,
-    x,
-    /*require_finite_gradient=*/false,
-    /*require_finite_hessian=*/false);
-  arma::mat hessian = eval.hessian;
+  arma::mat hessian = curvature;
   if (!hessian.is_finite()) {
     hessian.eye(controls.npar, controls.npar);
   }
@@ -488,16 +598,37 @@ static std::vector<arma::vec> select_neighbors(
 static arma::vec generate_start(int npar, const Controls& controls) {
   arma::vec point(npar);
   for (int i = 0; i < npar; ++i) {
-    double value = R::runif(controls.init_min, controls.init_max);
-    if (std::isfinite(controls.par_lower(i)) && value < controls.par_lower(i)) {
-      value = controls.par_lower(i);
-    }
-    if (std::isfinite(controls.par_upper(i)) && value > controls.par_upper(i)) {
-      value = controls.par_upper(i);
+    double low = controls.par_lower(i);
+    double upp = controls.par_upper(i);
+    double value;
+    if (std::isfinite(low) && std::isfinite(upp)) {
+      value = R::runif(low, upp);
+    } else {
+      value = R::runif(controls.init_min, controls.init_max);
+      if (std::isfinite(low) && value < low) {
+        value = low;
+      }
+      if (std::isfinite(upp) && value > upp) {
+        value = upp;
+      }
     }
     point(i) = value;
   }
   return point;
+}
+
+static arma::vec repair_start(Function f, arma::vec point,
+                              const Controls& controls) {
+  arma::vec center = initialization_center(controls.npar, controls);
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    vntrs::ObjectiveComponents value = vntrs::parse_objective(
+      f, point, /*need_gradient=*/false, controls.par_lower,
+      controls.par_upper, /*allow_nonfinite=*/true
+    );
+    if (std::isfinite(value.value)) return point;
+    point = 0.5 * (point + center);
+  }
+  return center;
 }
 
 static List initialize_search(
@@ -512,29 +643,30 @@ static List initialize_search(
   }
 
   for (int run = 0; run < controls.init_runs; ++run) {
-    arma::vec start = generate_start(npar, controls);
+    arma::vec start = repair_start(
+      f, generate_start(npar, controls), controls
+    );
+    if (!quiet) {
+      Rcpp::Rcout << "** Run " << (run + 1);
+    }
     auto run_start = std::chrono::steady_clock::now();
-    List local = trust_region_cpp(
+    List local = run_local(
       f,
-      wrap(start),
-      1.0,
-      10.0,
-      std::max(1, controls.init_iterlim),
+      start,
       minimize,
-      1e-6,
-      0.1,
-      wrap(controls.par_lower),
-      wrap(controls.par_upper)
+      controls,
+      storage,
+      quiet,
+      controls.init_iterlim
     );
     auto run_end = std::chrono::steady_clock::now();
     double duration = std::chrono::duration<double>(run_end - run_start).count();
 
-    bool success = as<bool>(local["converged"]);
+    bool success = as<bool>(local["success"]);
     arma::vec argument = as<arma::vec>(local["argument"]);
     double value = as<double>(local["value"]);
 
     if (!quiet) {
-      Rcpp::Rcout << "** Run " << (run + 1);
       Rcpp::Rcout << " [" << std::round(duration) << " s]";
     }
 
@@ -542,8 +674,10 @@ static List initialize_search(
       if (!quiet) {
         Rcpp::Rcout << " [found optimum]";
       }
-      if (storage.unique(argument, controls.tolerance)) {
-        storage.append(argument, value);
+      if (storage.unique(
+            argument, controls.tolerance, controls.relative_scale)) {
+        arma::mat local_model = as<arma::mat>(local["model"]);
+        storage.append(argument, value, local_model);
         if (!quiet) {
           Rcpp::Rcout << " [optimum is unknown]";
         }
@@ -583,12 +717,14 @@ static List initialize_search(
   }
 
   List best_run = results[best_index];
-  bool best_success = as<bool>(best_run["converged"]);
+  bool best_success = as<bool>(best_run["success"]);
   arma::vec best_argument = as<arma::vec>(best_run["argument"]);
   double best_value = as<double>(best_run["value"]);
   if (best_success && best_argument.is_finite() && std::isfinite(best_value)) {
-    if (storage.unique(best_argument, controls.tolerance)) {
-      storage.append(best_argument, best_value);
+    if (storage.unique(
+          best_argument, controls.tolerance, controls.relative_scale)) {
+      arma::mat best_model = as<arma::mat>(best_run["model"]);
+      storage.append(best_argument, best_value, best_model);
     }
     return List::create(
       Named("success") = true,
@@ -597,34 +733,27 @@ static List initialize_search(
   }
 
   if (!quiet) {
-    Rcpp::Rcout << "* Continue the best run " << (best_index + 1) << ".\n";
+    Rcpp::Rcout << "* Continue the best run " << (best_index + 1) << ".";
   }
 
   arma::vec restart = best_argument;
   if (!restart.is_finite()) {
-    restart = generate_start(npar, controls);
+    restart = repair_start(f, generate_start(npar, controls), controls);
   }
-  List extended = trust_region_cpp(
-    f,
-    wrap(restart),
-    1.0,
-    10.0,
-    controls.iterlim,
-    minimize,
-    1e-6,
-    0.1,
-    wrap(controls.par_lower),
-    wrap(controls.par_upper)
+  List extended = run_local(
+    f, restart, minimize, controls, storage, quiet, controls.iterlim
   );
-  bool extended_success = as<bool>(extended["converged"]);
+  bool extended_success = as<bool>(extended["success"]);
   arma::vec ext_argument = as<arma::vec>(extended["argument"]);
   double ext_value = as<double>(extended["value"]);
   if (extended_success && ext_argument.is_finite() && std::isfinite(ext_value)) {
     if (!quiet) {
       Rcpp::Rcout << " [found optimum]\n";
     }
-    if (storage.unique(ext_argument, controls.tolerance)) {
-      storage.append(ext_argument, ext_value);
+    if (storage.unique(
+          ext_argument, controls.tolerance, controls.relative_scale)) {
+      arma::mat ext_model = as<arma::mat>(extended["model"]);
+      storage.append(ext_argument, ext_value, ext_model);
     }
     return List::create(
       Named("success") = true,
@@ -634,6 +763,13 @@ static List initialize_search(
 
   if (!quiet) {
     Rcpp::Rcout << " [failed]\n";
+  }
+
+  if (!storage.empty()) {
+    return List::create(
+      Named("success") = true,
+      Named("x_best") = wrap(storage.best_argument(minimize))
+    );
   }
 
   NumericVector missing_x(npar, NA_REAL);
@@ -657,14 +793,19 @@ SEXP vntrs_cpp(
     double beta,
     int iterlim,
     double tolerance,
+    double known_optimum_radius,
     double inferior_tolerance,
+    double interruption_gradient_tolerance,
+    bool relative_scale,
     bool has_time_limit,
     double time_limit,
-    int cores,
+    bool has_evaluation_limit,
+    int evaluation_limit,
     NumericVector lower,
     NumericVector upper,
     bool quiet,
-    bool collect_all_optima
+    bool collect_all_optima,
+    double gradient_tolerance
 ) {
 
   if (npar <= 0) {
@@ -682,37 +823,64 @@ SEXP vntrs_cpp(
     beta,
     iterlim,
     tolerance,
+    known_optimum_radius,
     inferior_tolerance,
+    interruption_gradient_tolerance,
+    relative_scale,
     has_time_limit,
     time_limit,
-    cores,
+    has_evaluation_limit,
+    evaluation_limit,
     lower,
     upper,
-    collect_all_optima
+    collect_all_optima,
+    gradient_tolerance
   );
-  check_function(f, npar, controls);
-
   OptimaStorage storage(npar);
+  vntrs::EvaluationCounter evaluation_counter(
+    controls.has_evaluation_limit, controls.evaluation_limit
+  );
+  vntrs::ScopedEvaluationCounter evaluation_scope(&evaluation_counter);
+
+  check_function(f, npar, controls);
 
   auto start_time = std::chrono::steady_clock::now();
 
   if (!quiet) {
     Rcpp::Rcout << "Initialize VNTRS.\n";
   }
-  List init = initialize_search(f, npar, minimize, controls, storage, quiet);
-  bool init_success = as<bool>(init["success"]);
-  arma::vec x_best = as<arma::vec>(init["x_best"]);
-  if (!init_success || !x_best.is_finite()) {
-    warning("No optima found.");
-    return R_NilValue;
+  bool evaluation_limit_reached = false;
+  List init;
+  try {
+    init = initialize_search(f, npar, minimize, controls, storage, quiet);
+  } catch (const vntrs::EvaluationLimitReached&) {
+    evaluation_limit_reached = true;
   }
 
-  if (!quiet) {
+  arma::vec x_best;
+  if (evaluation_limit_reached) {
+    if (storage.empty()) {
+      warning("Stopped early because 'evaluation_limit' was reached.");
+      warning("No optima found.");
+      return R_NilValue;
+    }
+    x_best = storage.best_argument(minimize);
+  } else {
+    bool init_success = as<bool>(init["success"]);
+    x_best = as<arma::vec>(init["x_best"]);
+    if (!init_success || !x_best.is_finite()) {
+      warning("No optima found.");
+      return R_NilValue;
+    }
+  }
+  double x_best_value = storage.best_value(minimize);
+
+  if (!evaluation_limit_reached && !quiet) {
     Rcpp::Rcout << "Start VNTRS.\n";
   }
 
   int k = 1;
-  bool stop_loop = false;
+  bool stop_loop = evaluation_limit_reached;
   while (k <= controls.neighborhoods) {
     if (stop_loop) {
       break;
@@ -721,7 +889,9 @@ SEXP vntrs_cpp(
       Rcpp::Rcout << "* Select neighborhood " << k << ".\n";
     }
     double expansion = std::pow(1.5, k - 1);
-    std::vector<arma::vec> neighbors = select_neighbors(f, x_best, expansion, controls);
+    std::vector<arma::vec> neighbors = select_neighbors(
+      x_best, expansion, controls, storage.best_model(minimize)
+    );
 
     for (std::size_t j = 0; j < neighbors.size(); ++j) {
       if (controls.has_time_limit) {
@@ -739,7 +909,19 @@ SEXP vntrs_cpp(
       }
 
       auto neighbor_start = std::chrono::steady_clock::now();
-      List local = run_local(f, neighbors[j], minimize, controls, storage, quiet);
+      List local;
+      try {
+        local = run_local(
+          f, neighbors[j], minimize, controls, storage, quiet, controls.iterlim
+        );
+      } catch (const vntrs::EvaluationLimitReached&) {
+        evaluation_limit_reached = true;
+        stop_loop = true;
+        if (!quiet) {
+          Rcpp::Rcout << " [evaluation limit reached]\n";
+        }
+        break;
+      }
       auto neighbor_end = std::chrono::steady_clock::now();
       double duration = std::chrono::duration<double>(neighbor_end - neighbor_start).count();
       if (!quiet) {
@@ -762,11 +944,13 @@ SEXP vntrs_cpp(
           Rcpp::Rcout << " [found optimum]";
         }
         arma::vec arg_vec = as<arma::vec>(argument);
-        if (storage.unique(arg_vec, controls.tolerance)) {
+        if (storage.unique(
+              arg_vec, controls.tolerance, controls.relative_scale)) {
           if (!quiet) {
             Rcpp::Rcout << " [optimum is unknown]";
           }
-          storage.append(arg_vec, value);
+          arma::mat local_model = as<arma::mat>(local["model"]);
+          storage.append(arg_vec, value, local_model);
         }
       }
       if (!quiet) {
@@ -778,17 +962,33 @@ SEXP vntrs_cpp(
       break;
     }
     arma::vec x_new = storage.best_argument(minimize);
+    double x_new_value = storage.best_value(minimize);
     arma::vec diff = x_new - x_best;
     double dist_sq = arma::dot(diff, diff);
-    if (!std::isfinite(dist_sq) || dist_sq > controls.tolerance * controls.tolerance) {
+    double value_tolerance = std::sqrt(DBL_EPSILON) * std::max(
+      1.0, std::max(std::fabs(x_best_value), std::fabs(x_new_value))
+    );
+    double improvement = minimize
+      ? x_best_value - x_new_value : x_new_value - x_best_value;
+    bool meaningfully_better = std::isfinite(improvement) &&
+      improvement > value_tolerance;
+    bool equivalent_new_optimum = std::isfinite(dist_sq) &&
+      std::fabs(x_new_value - x_best_value) <= value_tolerance &&
+      dist_sq > 1.0;
+    if (meaningfully_better || equivalent_new_optimum) {
       if (!quiet) {
         Rcpp::Rcout << "* Reset neighborhood, because better optimum was found.\n";
       }
       x_best = x_new;
+      x_best_value = x_new_value;
       k = 1;
     } else {
       ++k;
     }
+  }
+
+  if (evaluation_limit_reached) {
+    warning("Stopped early because 'evaluation_limit' was reached.");
   }
 
   if (storage.empty()) {
@@ -803,14 +1003,29 @@ SEXP vntrs_cpp(
   }
 
   std::size_t n_opt = storage.size();
+  std::vector<std::size_t> order(n_opt);
+  for (std::size_t i = 0; i < n_opt; ++i) {
+    order[i] = i;
+  }
+  std::stable_sort(
+    order.begin(),
+    order.end(),
+    [&storage, minimize](std::size_t left, std::size_t right) {
+      return minimize
+        ? storage.values[left] < storage.values[right]
+        : storage.values[left] > storage.values[right];
+    }
+  );
+
   NumericMatrix args(n_opt, npar);
   NumericVector values(n_opt);
   for (std::size_t i = 0; i < n_opt; ++i) {
-    arma::vec arg = storage.arguments[i];
+    std::size_t source = order[i];
+    arma::vec arg = storage.arguments[source];
     for (int j = 0; j < npar; ++j) {
       args(i, j) = arg(j);
     }
-    values[i] = storage.values[i];
+    values[i] = storage.values[source];
   }
 
   double tol_value = std::sqrt(DBL_EPSILON) * std::max(1.0, std::fabs(best_value));
